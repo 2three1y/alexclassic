@@ -1,0 +1,142 @@
+name: Extract Alex voice data
+
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Which Mac OS X build to extract
+        required: true
+        type: choice
+        options:
+          - leopard
+          - snowleopard
+          - lion
+        default: leopard
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out alexclassic
+        uses: actions/checkout@v4
+
+      - name: Check out published extractors
+        uses: actions/checkout@v4
+        with:
+          repository: tgeczy/panthera-speech
+          path: panthera-speech
+
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          # Remove large preinstalled toolchains; Python and basic shell utilities stay available.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift
+          sudo apt-get clean
+          df -h "$RUNNER_TEMP"
+
+      - name: Resolve archive image and check disk capacity
+        id: image
+        env:
+          BUILD: ${{ inputs.build }}
+        run: |
+          python - <<'PY'
+          import json, os, shutil, sys, urllib.request
+          from urllib.parse import quote
+
+          items = {
+              "leopard": "OsxLeopardInstall",
+              "snowleopard": "MacOSXSnowLeopard",
+              "lion": "install-esd_202202",
+          }
+          identifier = items[os.environ["BUILD"]]
+          request = urllib.request.Request(
+              f"https://archive.org/metadata/{identifier}",
+              headers={"User-Agent": "alexclassic-github-actions/1.0"},
+          )
+          with urllib.request.urlopen(request, timeout=60) as response:
+              metadata = json.load(response)
+          files = metadata.get("files", [])
+          if identifier == "OsxLeopardInstall":
+              candidates = [f for f in files if f.get("name") == "osx leopard install.iso"]
+          else:
+              candidates = [
+                  f for f in files
+                  if f.get("name", "").lower().endswith((".iso", ".dmg", ".cdr", ".img"))
+              ]
+          candidates = [f for f in candidates if str(f.get("size", "")).isdigit()]
+          if not candidates:
+              print(f"::error::No install image file found in archive.org item {identifier}.")
+              sys.exit(1)
+          image = max(candidates, key=lambda f: int(f["size"]))
+          size = int(image["size"])
+          available = shutil.disk_usage(os.environ["RUNNER_TEMP"]).free
+          reserve = 4 * 1024**3  # headroom for extraction and the Alex-only ZIP
+          if available < size + reserve:
+              print(
+                  f"::error::Image {image['name']} needs {size:,} bytes; only "
+                  f"{available:,} bytes are free and {reserve:,} bytes are reserved "
+                  "for extraction. Runner disk space is insufficient."
+              )
+              sys.exit(1)
+          url = f"https://archive.org/download/{identifier}/{quote(image['name'])}"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"name={image['name']}\n")
+              output.write(f"size={size}\n")
+              output.write(f"url={url}\n")
+          print(f"Selected {identifier}/{image['name']} ({size:,} bytes).")
+          PY
+
+      - name: Download install image
+        env:
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          IMAGE_URL: ${{ steps.image.outputs.url }}
+        run: |
+          curl --fail --location --retry 3 --retry-delay 5 --continue-at - \
+            --output "$RUNNER_TEMP/$IMAGE_NAME" "$IMAGE_URL"
+          echo "IMAGE_PATH=$RUNNER_TEMP/$IMAGE_NAME" >> "$GITHUB_ENV"
+
+      - name: Run build extractor
+        env:
+          BUILD: ${{ inputs.build }}
+        run: |
+          case "$BUILD" in
+            leopard) TOOL=panthera-speech/leopard/tools/extract_leopard.py ;;
+            snowleopard) TOOL=panthera-speech/snowleopard/tools/extract_snowleopard.py ;;
+            lion) TOOL=panthera-speech/lion/tools/extract_lion.py ;;
+            *) echo "::error::Unsupported build: $BUILD"; exit 1 ;;
+          esac
+          python "$TOOL" "$IMAGE_PATH" --out "$RUNNER_TEMP/extracted"
+
+      - name: Keep only Alex voice tree and create ZIP
+        env:
+          BUILD: ${{ inputs.build }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, shutil, sys
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "extracted" / "Speech" / "Voices"
+          matches = [
+              p for p in root.iterdir()
+              if p.is_dir() and p.name.casefold() in {"alex.speechvoice", "alex"}
+          ] if root.is_dir() else []
+          if len(matches) != 1:
+              print(f"::error::Expected one Alex voice tree under {root}; found {len(matches)}.")
+              sys.exit(1)
+          staging = pathlib.Path(os.environ["RUNNER_TEMP"]) / "alex-only"
+          staging.mkdir()
+          shutil.copytree(matches[0], staging / matches[0].name)
+          archive = pathlib.Path(os.environ["RUNNER_TEMP"]) / f"alex-{os.environ['BUILD']}.zip"
+          shutil.make_archive(str(archive.with_suffix("")), "zip", root_dir=staging)
+          print(f"Created {archive} containing only {matches[0].name}.")
+          PY
+
+      - name: Upload Alex data artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alex-${{ inputs.build }}
+          path: ${{ runner.temp }}/alex-${{ inputs.build }}.zip
+          if-no-files-found: error
+          compression-level: 0
